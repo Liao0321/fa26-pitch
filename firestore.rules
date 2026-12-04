@@ -1,8 +1,12 @@
 rules_version = '2';
 
 // ============================================================
-// FA26 G1 提案比賽 — Firestore 安全規則
+// FA26 提案比賽 ＋ FA26 辯論比賽 — 共用的 Firestore 安全規則
+// 兩個網站用同一個 Firebase 專案，所以規則要放在同一份檔案裡：
+//   ・上半部：提案比賽（config、roster、judgeCards、teams、investments、investLogs），內容和舊站完全相同
+//   ・下半部：辯論比賽（debate_ 開頭的集合）
 // 貼到 Firebase 主控台 → Firestore Database → 規則 → 發布
+// ⚠️ 以後改任何一個網站的規則，都要用這份「合併後」的檔案，不要只貼其中一半
 // ============================================================
 
 service cloud.firestore {
@@ -162,6 +166,173 @@ service cloud.firestore {
         // 「變動後」必須等於同一批次寫入後的金額
         && getAfter(invPath(request.auth.uid)).data.logId == logId
         && request.resource.data.after == amountsOf(getAfter(invPath(request.auth.uid)).data);
+    }
+
+    // ============================================================
+    // ↓↓↓ FA26 辯論比賽（debate_ 開頭的集合）↓↓↓
+    // 共用上面的 isSchool()、isOwnerAdmin()，其他函式都用 d 開頭，避免和提案比賽混在一起
+    // ============================================================
+
+    function dRosterPath() { return /databases/$(database)/documents/debate_roster/$(myEmail()); }
+    function dHasRoster() { return isSchool() && exists(dRosterPath()); }
+    function dRoster() { return get(dRosterPath()).data; }
+
+    // 辯論比賽的管理員：廖老師，或名單上類別是「管理員」的人
+    function dIsAdmin() {
+      return isOwnerAdmin() || (dHasRoster() && dRoster().get('isAdmin', false) == true);
+    }
+
+    // 控制老師（主控台）：管理員，或名單上類別是「控制老師」的人
+    function dCanControl() {
+      return dIsAdmin() || (dHasRoster() && dRoster().get('canControl', false) == true);
+    }
+
+    // debate_config/settings（活動設定）、debate_config/rundown（流程）：任何人可讀，只有管理員可改
+    match /debate_config/{docId} {
+      allow read: if true;
+      allow write: if dIsAdmin();
+    }
+
+    // debate_roster/{email}：名單。本人只能讀自己的，管理員可讀寫全部
+    match /debate_roster/{email} {
+      allow read: if dIsAdmin() || (isSchool() && email == myEmail());
+      allow write: if dIsAdmin();
+    }
+
+    // 我在辯論比賽名單上的類別（am_pro、teacher…），不在名單上就是 null
+    function dMyCategory() { return dHasRoster() ? dRoster().get('category', null) : null; }
+    function dTeamPrivate(teamId) {
+      return get(/databases/$(database)/documents/debate_teams/$(teamId)/private/info).data;
+    }
+
+    // debate_teams/{am_pro|am_con|pm_pro|pm_con}：組員名字（不含 email）、簡報連結、每輪發言人的名字
+    // 任何人可讀；管理員可改全部（簡報連結由老師在後台設定）；該組組員只能改發言人名字
+    match /debate_teams/{teamId} {
+      allow read: if true;
+      allow write: if dIsAdmin() && teamId in ['am_pro', 'am_con', 'pm_pro', 'pm_con'];
+      allow update: if dMyCategory() == teamId
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['speakerNames', 'updatedAt'])
+        && request.resource.data.get('speakerNames', {}) is map
+        && request.resource.data.updatedAt == request.time;
+
+      // private/info：組員 email、每輪發言人的 email（不公開）
+      match /private/{docId} {
+        allow read: if dIsAdmin() || dMyCategory() == teamId;
+        allow write: if dIsAdmin();
+        // 組員只能改發言人，而且發言人一定要是這組的組員
+        allow update: if dMyCategory() == teamId && docId == 'info'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['speakers'])
+          && request.resource.data.speakers.keys().hasOnly(['r1', 'r2', 'r3'])
+          && (request.resource.data.speakers.get('r1', null) == null || request.resource.data.speakers.r1 in resource.data.memberEmails)
+          && (request.resource.data.speakers.get('r2', null) == null || request.resource.data.speakers.r2 in resource.data.memberEmails)
+          && (request.resource.data.speakers.get('r3', null) == null || request.resource.data.speakers.r3 in resource.data.memberEmails);
+      }
+    }
+
+    // 目前段落的發言人本人？（主控台換段落時會寫入 speakerTeam、speakerRound）
+    function dIsCurrentSpeaker() {
+      return isSchool()
+        && resource.data.get('speakerTeam', null) in ['am_pro', 'am_con', 'pm_pro', 'pm_con']
+        && resource.data.get('speakerRound', null) in [1, 2, 3]
+        && dTeamPrivate(resource.data.speakerTeam).get('speakers', {})
+             .get('r' + string(resource.data.speakerRound), '') == myEmail();
+    }
+
+    // debate_live/state：即時狀態（現在第幾段、倒數、投票開關）。任何人可讀，只有控制者可改
+    // 例外：當輪的發言人本人可以按「我說完了」，而且只能改 speakerDone、speakerDoneAt 這兩個欄位
+    match /debate_live/{docId} {
+      allow read: if true;
+      allow write: if dCanControl() && docId == 'state';
+      allow update: if docId == 'state' && dIsCurrentSpeaker()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['speakerDone', 'speakerDoneAt'])
+        && request.resource.data.speakerDone == true
+        && request.resource.data.speakerDoneAt == request.time;
+    }
+
+    // debate_votes/{session}_{round}_{email}：評分
+    //   讀：控制者（主控台、投影畫面要顯示人數）、管理員看統計；其他人只能讀自己的票
+    //   寫：只有那一輪開放中才能寫；文件 ID 一定是自己的 email；pro、con 是 1～5 的整數；該場選手不能投
+    //   倍數不存在票裡，統計時依名單計算
+    function dLiveVote() {
+      return get(/databases/$(database)/documents/debate_live/state).data.get('voteOpen', null);
+    }
+    function dValidVote(voteId) {
+      let d = request.resource.data;
+      let open = dLiveVote();
+      return isSchool()
+        && d.keys().hasOnly(['session', 'round', 'email', 'pro', 'con', 'updatedAt'])
+        && d.session in ['am', 'pm']
+        && d.round in [1, 2, 3]
+        && d.email == myEmail()
+        && voteId == d.session + '_' + string(d.round) + '_' + myEmail()
+        && d.pro is int && d.pro >= 1 && d.pro <= 5
+        && d.con is int && d.con >= 1 && d.con <= 5
+        && d.updatedAt == request.time
+        && open != null && open.get('session', null) == d.session && open.get('round', null) == d.round
+        && !(dMyCategory() in [d.session + '_pro', d.session + '_con']);
+    }
+    match /debate_votes/{voteId} {
+      allow read: if dCanControl() || (isSchool() && (resource == null || resource.data.email == myEmail()));
+      allow create: if dValidVote(voteId);
+      allow update: if dValidVote(voteId) && resource.data.email == myEmail();
+      allow delete: if dIsAdmin();
+    }
+
+    // debate_comments/{id}：觀眾留言牆
+    //   不存 email：作者用 uid 記錄，名稱由留言的人自己輸入（可以匿名）；按讚也只記 uid
+    //   讀：登入的學校帳號；被隱藏的留言只有作者本人和控制者看得到（查詢要加 hidden == false）
+    //   新增：100 字以內、名稱 20 字以內，讚數從 0 開始
+    //   按讚／收回讚：只能加上或拿掉自己的 uid，讚數同時 +1／−1
+    //   隱藏：控制者；刪除：作者本人或控制者
+    match /debate_comments/{id} {
+      allow read: if isSchool()
+        && (resource == null || resource.data.hidden == false
+            || resource.data.authorUid == request.auth.uid || dCanControl());
+      allow create: if isSchool()
+        && request.resource.data.keys().hasOnly(['session', 'text', 'authorUid', 'authorName', 'likedBy', 'likeCount', 'hidden', 'createdAt'])
+        && request.resource.data.session in ['am', 'pm']
+        && request.resource.data.text is string
+        && request.resource.data.text.size() >= 1 && request.resource.data.text.size() <= 100
+        && request.resource.data.authorName is string
+        && request.resource.data.authorName.size() >= 1 && request.resource.data.authorName.size() <= 20
+        && request.resource.data.authorUid == request.auth.uid
+        && request.resource.data.likedBy == []
+        && request.resource.data.likeCount == 0
+        && request.resource.data.hidden == false
+        && request.resource.data.createdAt == request.time;
+      allow update: if isSchool() && resource.data.hidden == false
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likedBy', 'likeCount'])
+        && (
+          (!(request.auth.uid in resource.data.likedBy)
+            && request.resource.data.likedBy == resource.data.likedBy.concat([request.auth.uid])
+            && request.resource.data.likeCount == resource.data.likeCount + 1)
+          || ((request.auth.uid in resource.data.likedBy)
+            && request.resource.data.likedBy == resource.data.likedBy.removeAll([request.auth.uid])
+            && request.resource.data.likeCount == resource.data.likeCount - 1)
+        );
+      allow update: if dCanControl()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['hidden'])
+        && request.resource.data.hidden is bool;
+      allow delete: if (isSchool() && resource.data.authorUid == request.auth.uid) || dCanControl();
+    }
+
+    // debate_awards/results：頒獎典禮的結果（優勝組、花和番茄的數量、MVP）
+    //   只有控制者（主控台、投影畫面）讀寫；頒獎前觀眾和選手都讀不到
+    //   「計算結果」要讀名單，所以實際上要用管理員帳號按；控制老師可以選 MVP、平手時指定優勝組
+    //
+    // debate_awards/public：「頒獎回顧」分頁用的公開版本（優勝組、花的數量、平均分、MVP、候選人名字，不含 email 和個人分數）
+    //   老師在主控台按「公開」才會產生，任何人（不用登入）都能讀；取消公開＝刪掉這份文件
+    match /debate_awards/{docId} {
+      allow read: if dCanControl() || docId == 'public';
+      allow write: if dCanControl() && docId in ['results', 'public'];
+    }
+
+    // debate_clock/{uid}：校時用。每人只能寫自己的，而且只能寫「伺服器現在的時間」
+    match /debate_clock/{uid} {
+      allow read: if isSchool() && request.auth.uid == uid;
+      allow write: if isSchool() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['t'])
+        && request.resource.data.t == request.time;
     }
   }
 }

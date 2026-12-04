@@ -1,15 +1,22 @@
 // 投影模式：介紹／排行榜／頒獎／資金重播
 // 需要管理員帳號（要讀取所有人的投資才能計算排行榜）
-import { collection, onSnapshot } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
-import { startPage, login, db, esc, watchSettings, teamLabel } from "./common.js";
+import { collection, doc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import { startPage, login, db, esc, watchSettings, teamLabel, toast } from "./common.js";
 import { teamDisplayName, teamNumber, plainText, isJudgeCardFilled, judgeDisplayName } from "./cards.js";
 import { computeStats } from "./stats.js";
 import { startReplay } from "./replay.js";
+import { canRecord, startTabRecording } from "./recorder.js";
 import { TEAM_IDS, EVENT_NAME } from "./firebase-config.js";
 
 const stage = document.getElementById("stage");
 const toolbar = document.getElementById("toolbar");
 const modeTools = document.getElementById("mode-tools");
+
+// 頒獎回顧（awards.html）也用這個檔案：<body data-public="1">
+//   不用登入；資料來自 config/ceremony（管理員在後台按「公開頒獎回顧」才會有），只有「頒獎」和「資金重播」兩種模式
+const PUBLIC = document.body.dataset.public === "1";
+const PUBLIC_MODES = ["awards", "replay"];
+let pub = undefined; // config/ceremony（undefined 讀取中、null 還沒公開）
 
 // ---------- 資料 ----------
 const data = {
@@ -22,7 +29,8 @@ const data = {
 };
 let stats = computeStats([], new Map());
 
-let mode = new URLSearchParams(location.search).get("mode") || "intro";
+let mode = new URLSearchParams(location.search).get("mode") || (PUBLIC ? "awards" : "intro");
+if (PUBLIC && !PUBLIC_MODES.includes(mode)) mode = "awards";
 let introIndex = 0;
 let awardStep = 0;
 let stopReplay = null;
@@ -31,6 +39,14 @@ let started = false;
 startPage({
   active: "",
   onProfile(p) {
+    if (PUBLIC) {
+      if (!started) {
+        started = true;
+        subscribePublic();
+        setMode(mode);
+      }
+      return;
+    }
     if (!p) {
       stage.innerHTML = `<div class="stage-center">
         <h1 class="screen-title">${esc(EVENT_NAME)}</h1>
@@ -79,9 +95,27 @@ function subscribe() {
   });
 }
 
+// 頒獎回顧：只讀公開版本（排名前三、全場總額、逐筆紀錄；紀錄裡沒有 email，一般觀眾只留姓）
+function subscribePublic() {
+  watchSettings((s) => { data.settings = s; refresh("settings"); });
+  onSnapshot(collection(db, "teams"), (snap) => {
+    data.teams = {};
+    snap.forEach((d) => { data.teams[d.id] = d.data(); });
+    refresh("cards");
+  });
+  onSnapshot(doc(db, "config", "ceremony"), (snap) => {
+    const first = pub === undefined;
+    pub = snap.exists() && snap.data().published === true ? snap.data() : null;
+    stats = { teams: {}, ranking: pub?.ranking || [], grandTotal: pub?.grandTotal || 0, investorCount: pub?.investorCount || 0 };
+    data.logs = (pub?.logs || []).map((l) => ({ ...l, at: { toMillis: () => Number(l.at) || 0 } }));
+    if (first || !auto) setMode(mode);
+  }, (e) => { console.warn(e); pub = null; setMode(mode); });
+}
+
 function refresh(kind) {
-  if (kind === "money") stats = computeStats(data.investments, data.roster);
+  if (kind === "money" && !PUBLIC) stats = computeStats(data.investments, data.roster);
   if (!started) return;
+  if (PUBLIC && !pub) return;
   if (mode === "intro" && kind === "cards") renderIntro();
   if (mode === "board" && (kind === "money" || kind === "settings" || kind === "cards")) renderBoard();
   if (mode === "awards" && (kind === "money" || kind === "cards" || kind === "settings")) renderAwards(false);
@@ -95,6 +129,7 @@ const name = (t) => teamDisplayName(t, data.teams[t]);
 
 // ---------- 模式切換 ----------
 function setMode(m) {
+  if (PUBLIC && !PUBLIC_MODES.includes(m)) return;
   mode = m;
   stopReplay?.();
   stopReplay = null;
@@ -104,6 +139,7 @@ function setMode(m) {
   toolbar.querySelectorAll("[data-mode]").forEach((b) => b.classList.toggle("btn-primary", b.dataset.mode === m));
   stage.className = `stage mode-${m}`;
   modeTools.innerHTML = "";
+  if (PUBLIC && !pub) return renderNotPublished();
   if (m === "intro") renderIntro();
   if (m === "board") renderBoard(true);
   if (m === "awards") { awardStep = 0; renderAwards(true); }
@@ -114,8 +150,83 @@ function setMode(m) {
 
 toolbar.addEventListener("click", (e) => {
   const m = e.target.closest("[data-mode]")?.dataset.mode;
-  if (m) setMode(m);
+  if (m) { stopAuto(); setMode(m); }
 });
+
+function renderNotPublished() {
+  stage.innerHTML = pub === undefined
+    ? `<div class="stage-center"><p class="screen-muted">載入中…</p></div>`
+    : `<section class="stage-center">
+        <span class="tag tag-xl">AWARD CEREMONY</span>
+        <h1 class="screen-title">頒獎回顧</h1>
+        <p class="screen-muted">頒獎典禮結束後，老師公開結果，這裡就能重播頒獎和資金重播動畫。</p>
+      </section>`;
+}
+
+// ---------- 頒獎回顧：從頭播放、錄成影片 ----------
+// 頒獎每一步停幾毫秒（標題、第三名、第二名、第一名），第一名多停一下讓金幣雨下完
+let auto = null; // { timer, onDone }
+function stopAuto() {
+  if (!auto) return;
+  clearTimeout(auto.timer);
+  auto = null;
+}
+function playAll(onDone) {
+  stopAuto();
+  if (!pub) { toast("頒獎結果還沒公開", "error"); return; }
+  auto = { timer: null, onDone };
+  setMode("awards");
+  const steps = awardSteps();
+  const next = (i) => {
+    const last = i >= steps.length - 1;
+    auto.timer = setTimeout(() => {
+      if (!auto) return;
+      if (last) { setMode("replay"); return; } // 重播播完會呼叫 replayEnded()
+      awardStep = i + 1;
+      renderAwards(true);
+      next(i + 1);
+    }, i === 0 ? 3500 : last ? 7000 : 4500);
+  };
+  next(0);
+}
+function replayEnded() {
+  if (!auto) return;
+  const f = auto.onDone;
+  auto = null;
+  setTimeout(() => f?.(), 2500);
+}
+
+let recording = null;
+async function toggleRecording() {
+  if (recording) { recording.stop(); return; }
+  if (!pub) { toast("頒獎結果還沒公開", "error"); return; }
+  toast("請在跳出的視窗選「這個分頁」，並勾選「分享分頁音訊」", "info", 6000);
+  const rec = await startTabRecording({
+    filename: `${EVENT_NAME}_頒獎典禮`,
+    onStop(ext) {
+      recording = null;
+      stopAuto();
+      document.body.classList.remove("is-recording");
+      document.getElementById("rec-btn").textContent = "⏺ 錄成影片";
+      if (ext) toast(`影片已下載（.${ext}）`, "ok", 5000);
+    },
+  });
+  if (!rec) return;
+  recording = rec;
+  document.body.classList.add("is-recording");
+  toolbar.classList.add("is-hidden");
+  document.getElementById("rec-btn").textContent = "⏹ 停止錄影";
+  setTimeout(() => { if (recording === rec) playAll(() => rec.stop()); }, 1200);
+}
+if (PUBLIC) {
+  const recBtn = document.getElementById("rec-btn");
+  if (!canRecord()) {
+    recBtn.disabled = true;
+    recBtn.title = "這個瀏覽器不支援錄影，請用電腦版 Chrome，或用手機內建的螢幕錄影";
+  }
+  recBtn.addEventListener("click", toggleRecording);
+  document.getElementById("play-all").addEventListener("click", () => playAll());
+}
 
 document.getElementById("fullscreen").addEventListener("click", toggleFullscreen);
 function toggleFullscreen() {
@@ -126,11 +237,13 @@ function toggleFullscreen() {
 // 工具列：滑鼠不動 3 秒後自動隱藏
 let hideTimer;
 function showToolbar() {
+  if (document.body.classList.contains("is-recording")) return;
   toolbar.classList.remove("is-hidden");
   clearTimeout(hideTimer);
   hideTimer = setTimeout(() => toolbar.classList.add("is-hidden"), 3000);
 }
 document.addEventListener("mousemove", showToolbar);
+document.addEventListener("pointerdown", showToolbar);
 showToolbar();
 
 document.addEventListener("keydown", (e) => {
@@ -138,19 +251,23 @@ document.addEventListener("keydown", (e) => {
   const k = e.key;
   if (k === "f" || k === "F") return toggleFullscreen();
   const MODES = ["intro", "board", "awards", "replay", "judges", "pitch"];
-  if (/^[1-6]$/.test(k)) return setMode(MODES[Number(k) - 1]);
+  if (/^[1-6]$/.test(k) && !PUBLIC) return setMode(MODES[Number(k) - 1]);
   if (k === "Escape" && mode === "judges" && judgeIndex >= 0) { judgeIndex = -1; return renderJudges(); }
   if (k === "Enter" && mode === "pitch") { e.preventDefault(); return openPitchSlides(); }
   const next = ["ArrowRight", "ArrowDown", "PageDown", " ", "Enter"].includes(k);
   const prev = ["ArrowLeft", "ArrowUp", "PageUp", "Backspace"].includes(k);
   if (!next && !prev) return;
   e.preventDefault();
+  if (PUBLIC && recording) return; // 錄影中不要被鍵盤打斷
+  stopAuto();
   step(next ? 1 : -1);
 });
 
 stage.addEventListener("click", (e) => {
   if (e.target.closest("button, a")) return;
   if (mode === "pitch") return; // 提案播放只用按鈕或鍵盤換組，避免誤點
+  if (PUBLIC && (recording || !pub)) return;
+  stopAuto();
   // 點畫面右側＝下一張，左側＝上一張
   step(e.clientX > window.innerWidth / 3 ? 1 : -1);
 });
@@ -505,7 +622,8 @@ function renderReplay() {
       teamIds: TEAM_IDS,
       teamName: name,
       // 小人頭上的名字：名單上的名字 → Google 帳號名字 → 帳號
-      personName: (log) => data.roster.get(log.email)?.name || log.name || log.account,
+      personName: (log) => (PUBLIC ? log.name || "" : data.roster.get(log.email)?.name || log.name || log.account),
+      onEnd: replayEnded,
     });
   };
   modeTools.querySelector("#replay-restart").addEventListener("click", run);

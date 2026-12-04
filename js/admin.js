@@ -1,6 +1,6 @@
 // 管理後台
 import {
-  collection, doc, getDoc, getDocs, setDoc, onSnapshot, writeBatch, serverTimestamp,
+  collection, doc, getDoc, getDocs, setDoc, deleteDoc, onSnapshot, writeBatch, serverTimestamp,
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import {
   startPage, login, db, esc, toast, confirmDialog, teamLabel, isSchoolEmail, DEFAULT_SETTINGS,
@@ -10,6 +10,7 @@ import { SCHOOL_DOMAIN, TEAM_IDS, OWNER_ADMINS } from "./firebase-config.js";
 import { DEFAULT_CONTENT } from "./defaults.js";
 import { renderText, renderSchedule, teamDisplayName } from "./cards.js";
 import { computeStats } from "./stats.js";
+import { surnameOf } from "./replay.js";
 
 const gate = document.getElementById("gate");
 const area = document.getElementById("admin-area");
@@ -44,9 +45,10 @@ startPage({
       started = true;
       ensureSettings();
       watchRoster();
-      watchSettings((s) => { settings = s; renderSwitches(); renderContentPreview(); });
+      watchSettings((s) => { settings = s; renderSwitches(); renderContentPreview(); renderRecap(); });
       watchContent(fillContentOnce);
       watchInvestments();
+      watchRecap();
     }
   },
 });
@@ -213,7 +215,81 @@ function changeText(log) {
     .join("；") || "（無變動）";
 }
 
+// ---------- 公開頒獎回顧（config/ceremony：任何人可讀） ----------
+let recap = null; // 目前公開的版本（null ＝ 還沒公開）
+function watchRecap() {
+  onSnapshot(doc(db, "config", "ceremony"), (snap) => {
+    recap = snap.exists() ? snap.data() : null;
+    renderRecap();
+  }, (e) => console.warn(e));
+}
+
+// 公開版本：排名前三（有錢的）、全場總額、逐筆紀錄（帳號換成代號、名字只留姓，評審留全名）
+function buildRecap() {
+  const stats = computeStats(investments, rosterMap());
+  const ranking = stats.ranking.filter((s) => s.rank <= 3 && s.total > 0)
+    .map(({ teamId, rank, total, judge, audience, supporters }) => ({ teamId, rank, total, judge, audience, supporters }));
+  const ids = new Map();
+  const amounts = (o) => Object.fromEntries(TEAM_IDS.map((t) => [t, Number(o?.[t]) || 0]));
+  const recapLogs = logs.map((l) => {
+    if (!ids.has(l.account)) ids.set(l.account, `p${String(ids.size).padStart(4, "0")}`);
+    const full = personName(l.email) || l.name || "";
+    return {
+      account: ids.get(l.account),
+      name: l.isJudge ? full : surnameOf(full) || "",
+      isJudge: !!l.isJudge,
+      before: amounts(l.before),
+      after: amounts(l.after),
+      at: l.at?.toMillis?.() || 0,
+    };
+  });
+  return { published: true, ranking, grandTotal: stats.grandTotal, investorCount: stats.investorCount, logs: recapLogs };
+}
+const recapKey = (r) => JSON.stringify([r?.ranking, r?.grandTotal, r?.investorCount, r?.logs]);
+
+function renderRecap() {
+  const box = document.getElementById("recap-box");
+  if (!box) return;
+  const url = new URL("awards.html", location.href).href;
+  const stale = recap && recapKey(recap) !== recapKey(buildRecap());
+  box.innerHTML = `
+    ${recap ? `<p class="small" style="margin:6px 0">✅ 已公開${fmtTime(recap.publishedAt) ? `（${fmtTime(recap.publishedAt)}）` : ""}：<a href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a></p>` : ""}
+    ${stale ? `<p class="small" style="margin:6px 0;color:var(--red)">投資紀錄在公開之後又變了，按「更新公開內容」大家才會看到最新的。</p>` : ""}
+    ${settings.investState !== "settled" ? `<p class="small muted" style="margin:6px 0">提醒：投資還沒結算，建議結算後再公開。</p>` : ""}
+    <div class="row">
+      <button class="btn ${recap ? "" : "btn-primary"}" id="recap-publish" type="button" ${logs.length ? "" : "disabled"}>${recap ? "更新公開內容" : "公開頒獎回顧"}</button>
+      ${recap ? `<a class="btn" href="awards.html" target="_blank" rel="noopener">打開頒獎回顧</a><button class="btn btn-danger" id="recap-unpublish" type="button">取消公開</button>` : `<a class="btn" href="screen.html?mode=awards" target="_blank" rel="noopener">先在投影模式預覽</a>`}
+    </div>`;
+}
+
+document.getElementById("recap-box").addEventListener("click", async (e) => {
+  if (e.target.closest("#recap-publish")) {
+    if (!recap) {
+      const ok = await confirmDialog({
+        title: "公開頒獎回顧？",
+        body: "<p>公開後，任何人打開網站都能看到前三名、募資總額，以及整場的金幣流向動畫（一般觀眾只顯示姓）。</p><p>請在頒獎典禮結束之後再按。</p>",
+        okText: "公開",
+      });
+      if (!ok) return;
+    }
+    try {
+      await setDoc(doc(db, "config", "ceremony"), { ...buildRecap(), publishedAt: serverTimestamp() });
+      toast("已公開到「頒獎回顧」", "ok");
+    } catch (err) {
+      toast(`公開失敗：${err.message}`, "error", 5000);
+    }
+  }
+  if (e.target.closest("#recap-unpublish")) {
+    const ok = await confirmDialog({ title: "取消公開？", body: "<p>選單上的「頒獎回顧」會消失，其他人就看不到了。</p>", okText: "取消公開" });
+    if (!ok) return;
+    deleteDoc(doc(db, "config", "ceremony"))
+      .then(() => toast("已取消公開", "ok"))
+      .catch((err) => toast(`操作失敗：${err.message}`, "error"));
+  }
+});
+
 function renderRecords() {
+  renderRecap();
   const stats = computeStats(investments, rosterMap());
   document.getElementById("stats-box").innerHTML = `
     <div class="stat-grid" style="margin:0 0 16px">
@@ -322,6 +398,7 @@ document.getElementById("clear-all").addEventListener("click", async () => {
       refs.slice(i, i + 400).forEach((r) => batch.delete(r));
       await batch.commit();
     }
+    await deleteDoc(doc(db, "config", "ceremony")); // 公開的頒獎回顧也一起收回
     await setDoc(doc(db, "config", "settings"), { investState: "notOpen", hideAmounts: true }, { merge: true });
     toast(`已清除 ${refs.length} 筆資料，投資狀態已改回「尚未開放」`, "ok", 5000);
   } catch (e) {
