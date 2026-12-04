@@ -264,3 +264,17 @@
   .intro-slide, .award-card { grid-template-columns: 1fr; }
   .screen-body { overflow: auto; }
 }
+
+/* ============================================================
+   頒獎回顧（awards.html）：錄影時工具列和滑鼠游標一直藏著
+   ============================================================ */
+.screen-body.is-recording .screen-toolbar { transform: translateY(-100%); opacity: 0; pointer-events: none; }
+.screen-body.is-recording { cursor: none; }
+/* 手機直拿：畫面是照 16:9 投影設計的，提醒橫過來看 */
+.rc-rotate { display: none; }
+@media (orientation: portrait) and (max-width: 700px) {
+  .rc-rotate {
+    display: block; position: fixed; left: 0; right: 0; bottom: 0; z-index: 70;
+    background: var(--ink); color: #fff; text-align: center; font-size: 14px; padding: 8px;
+  }
+}

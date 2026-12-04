@@ -248,9 +248,13 @@ const NAV = [
   { id: "home", href: "index.html", label: "首頁" },
   { id: "judges", href: "judges.html", label: "評審" },
   { id: "teams", href: "teams.html", label: "參賽隊伍" },
+  { id: "awards", href: "awards.html", label: "頒獎回顧", show: (p) => recapPublished || !!p?.isAdmin },
   { id: "edit", href: "edit.html", label: "編輯我的卡片", show: (p) => p && (p.isJudge || p.team || p.isAdmin) },
   { id: "admin", href: "admin.html", label: "管理後台", show: (p) => p && p.isAdmin },
 ];
+
+// 「頒獎回顧」：管理員在後台按「公開」之後（config/ceremony 存在），選單才會出現
+let recapPublished = false;
 
 function renderHeader(active, profile) {
   const header = document.getElementById("site-header");
@@ -301,11 +305,20 @@ export function startPage({ active, onProfile = () => {} }) {
     return;
   }
 
+  let current = null;
+  onSnapshot(doc(db, "config", "ceremony"), (snap) => {
+    const v = snap.exists() && snap.data().published === true;
+    if (v === recapPublished) return;
+    recapPublished = v;
+    renderHeader(active, current);
+  }, () => {});
+
   let stopRoster = null;
   onAuthStateChanged(auth, (user) => {
     stopRoster?.();
     stopRoster = null;
     if (!user || !isSchoolEmail(user.email)) {
+      current = null;
       renderHeader(active, null);
       onProfile(null);
       return;
@@ -313,11 +326,13 @@ export function startPage({ active, onProfile = () => {} }) {
     const email = user.email.toLowerCase();
     stopRoster = onSnapshot(doc(db, "roster", email), (snap) => {
       const profile = buildProfile(user, snap.exists() ? snap.data() : null);
+      current = profile;
       renderHeader(active, profile);
       onProfile(profile);
     }, (err) => {
       console.error(err);
       const profile = buildProfile(user, null);
+      current = profile;
       renderHeader(active, profile);
       onProfile(profile);
     });

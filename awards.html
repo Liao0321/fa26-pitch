@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>頒獎回顧｜FA26 G1 提案比賽</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;700;900&family=Press+Start+2P&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/style.css">
+  <link rel="stylesheet" href="css/screen.css">
+</head>
+<body class="screen-body" data-public="1">
+  <!-- 頒獎回顧：管理員在後台按「公開頒獎回顧」之後，任何人（不用登入）都能重播頒獎和資金重播、錄成影片
+       畫面和投影模式（screen.html）的「頒獎」「資金重播」一模一樣，共用 js/screen.js -->
+  <div id="toolbar" class="screen-toolbar">
+    <div class="toolbar-group">
+      <a class="btn btn-small" href="index.html">← 回首頁</a>
+      <button class="btn btn-small" data-mode="awards" type="button">頒獎</button>
+      <button class="btn btn-small" data-mode="replay" type="button">資金重播</button>
+    </div>
+    <div class="toolbar-group" id="mode-tools"></div>
+    <div class="toolbar-group">
+      <button class="btn btn-small btn-primary" id="play-all" type="button">▶ 從頭播放</button>
+      <button class="btn btn-small" id="rec-btn" type="button">⏺ 錄成影片</button>
+      <button class="btn btn-small" id="fullscreen" type="button">⛶ 全螢幕</button>
+    </div>
+  </div>
+
+  <main id="stage" class="stage">
+    <div class="stage-center"><p class="screen-muted">載入中…</p></div>
+  </main>
+
+  <div class="rc-rotate">把手機橫過來看比較清楚</div>
+
+  <script type="module" src="js/screen.js"></script>
+</body>
+</html>

@@ -73,14 +73,15 @@ function fmtClock(ms) {
 }
 
 // 名字放不下時只顯示姓：中文取第一個字；英文取第一個單字
-function surnameOf(name) {
+export function surnameOf(name) {
   const s = String(name).trim();
   if (/^[㐀-鿿]/.test(s)) return s[0];
   if (/^\d+$/.test(s)) return null; // 學號帳號沒有姓
   return s.split(/[\s.-]+/)[0];
 }
 
-export function startReplay(canvas, { logs, settings, teamIds, teamName, personName = (l) => l.account }) {
+// onEnd：所有金幣都落定後呼叫一次（頒獎回顧「從頭播放」、錄影用）
+export function startReplay(canvas, { logs, settings, teamIds, teamName, personName = (l) => l.account, onEnd = null }) {
   const ctx = canvas.getContext("2d");
   const judgeQuota = settings?.judgeCoins ?? 20;
   const defaultQuota = settings?.defaultCoins ?? 5;
@@ -93,7 +94,7 @@ export function startReplay(canvas, { logs, settings, teamIds, teamName, personN
     if (!people.has(log.account)) {
       people.set(log.account, {
         account: log.account,
-        name: personName(log) || log.account,
+        name: personName(log) ?? log.account,
         isJudge: !!log.isJudge,
         wallet: log.isJudge ? judgeQuota : defaultQuota,
         color: COLORS.shirts[hash(log.account) % COLORS.shirts.length],
@@ -313,6 +314,7 @@ export function startReplay(canvas, { logs, settings, teamIds, teamName, personN
     }
 
     const final = time >= endTime && !coins.length && !queue.length;
+    if (final && onEnd) { const f = onEnd; onEnd = null; setTimeout(f, 0); }
     drawBackground(final);
     drawTeams(final);
     ordered.forEach(drawPerson);
